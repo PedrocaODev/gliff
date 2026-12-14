@@ -88,7 +88,6 @@ fn run(reports: Receiver<(u32, Progress)>, cancels: UnboundedSender<u32>) -> dbu
             let Some(slot) = notes.lock().unwrap().slot_for(job, &p) else {
                 continue;
             };
-            let failed = matches!(p.state, State::Failed(_));
             let note = render(&p);
             let hints: HashMap<&str, Variant<Box<dyn RefArg>>> = note
                 .hints
@@ -111,7 +110,7 @@ fn run(reports: Receiver<(u32, Progress)>, cancels: UnboundedSender<u32>) -> dbu
             );
             match sent {
                 Ok((id,)) => {
-                    notes.lock().unwrap().shown(job, id, p.is_final(), failed);
+                    notes.lock().unwrap().shown(job, id, &p);
                     if let Some(stale) = slot.close {
                         let closed: dbus::Result<()> =
                             proxy.method_call(BUS, "CloseNotification", (stale,));
@@ -136,7 +135,7 @@ struct Notes {
     by_note: HashMap<u32, u32>,
     silenced: Vec<u32>,
     /// The notification that shows the latest failure, while it is open.
-    failure: Option<u32>,
+    failure_note: Option<u32>,
 }
 
 /// Where to post a report.
@@ -144,7 +143,7 @@ struct Notes {
 struct Slot {
     /// The notification id to replace; 0 posts a new one.
     replaces: u32,
-    /// A notification of the job that the post leaves behind, to close.
+    /// The job's own notification, which the shared one replaces, to close.
     close: Option<u32>,
 }
 
@@ -159,7 +158,7 @@ impl Notes {
             self.silenced.retain(|&j| j != job);
         }
         let own = self.by_job.get(&job).copied();
-        if let (true, Some(shared)) = (failed, self.failure) {
+        if let Some(shared) = self.failure_note.filter(|_| failed) {
             return Some(Slot {
                 replaces: shared,
                 close: own.filter(|&n| n != shared),
@@ -171,13 +170,13 @@ impl Notes {
         })
     }
 
-    fn shown(&mut self, job: u32, note: u32, done: bool, failed: bool) {
-        if done {
+    fn shown(&mut self, job: u32, note: u32, p: &Progress) {
+        if p.is_final() {
             if let Some(old) = self.by_job.remove(&job) {
                 self.by_note.remove(&old);
             }
-            if failed {
-                self.failure = Some(note);
+            if matches!(p.state, State::Failed(_)) {
+                self.failure_note = Some(note);
             }
         } else {
             self.by_job.insert(job, note);
@@ -190,8 +189,8 @@ impl Notes {
     }
 
     fn dismissed(&mut self, note: u32) {
-        if self.failure == Some(note) {
-            self.failure = None;
+        if self.failure_note == Some(note) {
+            self.failure_note = None;
         }
         if let Some(job) = self.by_note.remove(&note) {
             self.by_job.remove(&job);
@@ -301,7 +300,7 @@ mod tests {
     fn a_dismissed_job_is_only_shown_again_when_it_fails() {
         let mut notes = Notes::default();
         assert_eq!(notes.slot_for(7, &running(None)), Some(slot(0)));
-        notes.shown(7, 42, false, false);
+        notes.shown(7, 42, &running(None));
         assert_eq!(notes.slot_for(7, &running(None)), Some(slot(42)));
         assert_eq!(notes.job_of(42), Some(7));
         notes.dismissed(42);
@@ -313,9 +312,9 @@ mod tests {
     fn failures_of_different_jobs_share_one_notification() {
         let mut notes = Notes::default();
         assert_eq!(notes.slot_for(1, &failed()), Some(slot(0)));
-        notes.shown(1, 10, true, true);
+        notes.shown(1, 10, &failed());
         assert_eq!(notes.slot_for(2, &failed()), Some(slot(10)));
-        notes.shown(2, 10, true, true);
+        notes.shown(2, 10, &failed());
         // Once it is closed, the next failure posts a new one.
         notes.dismissed(10);
         assert_eq!(notes.slot_for(3, &failed()), Some(slot(0)));
@@ -324,8 +323,8 @@ mod tests {
     #[test]
     fn a_failure_closes_the_running_notification_of_its_job() {
         let mut notes = Notes::default();
-        notes.shown(1, 10, true, true);
-        notes.shown(2, 20, false, false);
+        notes.shown(1, 10, &failed());
+        notes.shown(2, 20, &running(None));
         assert_eq!(
             notes.slot_for(2, &failed()),
             Some(Slot {
@@ -333,7 +332,7 @@ mod tests {
                 close: Some(20)
             })
         );
-        notes.shown(2, 10, true, true);
+        notes.shown(2, 10, &failed());
         // The closed running notification must not silence anything.
         notes.dismissed(20);
         assert!(notes.silenced.is_empty());
